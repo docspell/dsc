@@ -297,6 +297,52 @@ fn remote_download_zip() -> Result<()> {
 }
 
 #[test]
+fn remote_export_without_metadata() -> Result<()> {
+    let target = tempfile::tempdir()?;
+    let export = |args: &[&str]| -> Result<()> {
+        mk_cmd()?
+            .arg("export")
+            .arg("--target")
+            .arg(target.path())
+            .args(args)
+            .arg("name:*")
+            .assert()
+            .success();
+        Ok(())
+    };
+    let item = target
+        .path()
+        .join("items")
+        .join(&ITEM_ID2[..2])
+        .join(ITEM_ID2);
+    let metadata = item.join("metadata.json");
+
+    export(&["--without-metadata"])?;
+    assert!(!metadata.exists());
+    let attachment = item
+        .join("files")
+        .join("wordpress-pdf-invoice-plugin-sample.pdf");
+    let original = fs::read(&attachment)?;
+    assert!(!original.is_empty());
+
+    export(&[])?;
+    assert!(metadata.is_file());
+
+    fs::write(&metadata, "keep me")?;
+    fs::write(&attachment, "old copy")?;
+    export(&["--without-metadata", "--overwrite"])?;
+    assert_eq!(fs::read_to_string(&metadata)?, "keep me");
+    assert_eq!(fs::read(&attachment)?, original);
+
+    fs::write(&attachment, "old copy")?;
+    export(&["--overwrite"])?;
+    assert_eq!(fs::read(&attachment)?, original);
+    let json: serde_json::Value = serde_json::from_slice(&fs::read(metadata)?)?;
+    assert_eq!(json["id"], ITEM_ID2);
+    Ok(())
+}
+
+#[test]
 fn remote_admin_convert_all_pdfs() -> Result<()> {
     let mut cmd = mk_cmd()?;
     let out = cmd.arg("admin").arg("convert-all-pdfs").assert();

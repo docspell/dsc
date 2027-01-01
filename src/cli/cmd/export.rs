@@ -36,10 +36,10 @@ impl Default for LinkNaming {
 /// `target` directory. All files are stored below the `items`
 /// subdirectory. In there the first two letters of the item id are
 /// used to create another subdirectory. Then the complete item id is
-/// used for another subdirectory. In the last one, a file
-/// `metadata.json` is created that contains all the metadata to the
-/// item (tags, correspondents, etc). The attachments are all stored
-/// in the `files` subdirectory.
+/// used for another subdirectory. By default, `metadata.json` stores
+/// the item's metadata (tags, correspondents, etc.) there. Use
+/// `--without-metadata` to skip this file. Attachments are stored in
+/// the `files` subdirectory.
 ///
 /// The `--*-links` options can be used to create a symlink tree based
 /// on some metadata, like tags, correspondents or item date.
@@ -63,6 +63,11 @@ pub struct Input {
     /// skipped if there is already a file with the same name present.
     #[arg(long)]
     overwrite: bool,
+
+    /// Skip writing metadata.json. Existing metadata files are left
+    /// untouched even with --overwrite.
+    #[arg(long)]
+    without_metadata: bool,
 
     /// Specify after which of an items' property the links to it
     /// should be named. (Defaults to id)
@@ -119,6 +124,9 @@ pub enum Error {
     #[snafu(display("Error creating a file: {}", source))]
     CreateFile { source: std::io::Error },
 
+    #[snafu(display("Invalid attachment filename: {}", name))]
+    InvalidFileName { name: String },
+
     #[snafu(display("Error deleting a file: {}", source))]
     DeleteFile { source: std::io::Error },
 
@@ -171,7 +179,7 @@ fn export(req: &SearchReq, opts: &Input, ctx: &Context) -> Result<usize, Error> 
         for item in g.items {
             item_counter += 1;
             let item_dir = items.join(&item.id[0..2]).join(&item.id);
-            export_item(&item, opts.overwrite, &item_dir, ctx)?;
+            export_item(&item, opts, &item_dir, ctx)?;
 
             if opts.date_links {
                 let link_dir = by_date.join(format_date_by(item.date, "%Y-%m"));
@@ -216,31 +224,29 @@ fn export_message(item: Item, ctx: &Context) -> Result<(), Error> {
     Ok(())
 }
 
-fn export_item(item: &Item, overwrite: bool, item_dir: &Path, ctx: &Context) -> Result<(), Error> {
+fn export_item(item: &Item, opts: &Input, item_dir: &Path, ctx: &Context) -> Result<(), Error> {
     log::debug!("Exporting item {}/{}", item.id, item.name);
-    let meta_file = item_dir.join("metadata.json");
-    if meta_file.exists() && overwrite {
-        log::debug!(
-            "Remove existing meta file {}, due to overwrite=true",
-            meta_file.display()
-        );
-        std::fs::remove_file(&meta_file).context(DeleteFileSnafu)?;
-    }
-    if !item_dir.exists() {
-        std::fs::create_dir_all(&item_dir).context(CreateFileSnafu)?;
-    }
-    if !&meta_file.exists() {
-        let file = std::fs::File::create(&meta_file).context(CreateFileSnafu)?;
-        let fw = std::io::BufWriter::new(file);
-        serde_json::to_writer_pretty(fw, item).context(JsonSnafu)?;
-    } else {
-        log::debug!("Skip existing meta file: {}", meta_file.display());
+    let file_dir = item_dir.join("files");
+    std::fs::create_dir_all(&file_dir).context(CreateFileSnafu)?;
+
+    if !opts.without_metadata {
+        let meta_file = item_dir.join("metadata.json");
+        if meta_file.exists() && opts.overwrite {
+            log::debug!(
+                "Remove existing meta file {}, due to overwrite=true",
+                meta_file.display()
+            );
+            std::fs::remove_file(&meta_file).context(DeleteFileSnafu)?;
+        }
+        if !meta_file.exists() {
+            let file = std::fs::File::create(&meta_file).context(CreateFileSnafu)?;
+            let fw = std::io::BufWriter::new(file);
+            serde_json::to_writer_pretty(fw, item).context(JsonSnafu)?;
+        } else {
+            log::debug!("Skip existing meta file: {}", meta_file.display());
+        }
     }
 
-    let file_dir = item_dir.join("files");
-    if !file_dir.exists() {
-        std::fs::create_dir_all(&file_dir).context(CreateFileSnafu)?;
-    }
     let dl = Downloads::from_item(item);
     for attach in dl {
         log::debug!("Saving attachment: {}/{}", attach.id, attach.name);
@@ -249,18 +255,35 @@ fn export_item(item: &Item, overwrite: bool, item_dir: &Path, ctx: &Context) -> 
             .context(HttpClientSnafu)?;
         if let Some(mut orig_file) = orig {
             let file_name = orig_file.get_filename().unwrap_or(attach.name);
-            let file_path = file_dir.join(file_name);
-            if file_path.exists() && overwrite {
-                log::debug!(
-                    "Removing existing {}, due to overwrite=true",
-                    file_path.display()
-                );
-                std::fs::remove_file(&meta_file).context(DeleteFileSnafu)?;
+            if Path::new(&file_name).file_name() != Some(file_name.as_ref()) {
+                return Err(Error::InvalidFileName { name: file_name });
             }
+            let file_path = file_dir.join(file_name);
             if !file_path.exists() {
                 let file = std::fs::File::create(&file_path).context(CreateFileSnafu)?;
                 let mut fw = std::io::BufWriter::new(file);
                 orig_file.copy_to(&mut fw).context(HttpClientSnafu)?;
+            } else if opts.overwrite {
+                // Keep the previous attachment until its replacement is complete.
+                let mut file =
+                    tempfile::NamedTempFile::new_in(&file_dir).context(CreateFileSnafu)?;
+                orig_file.copy_to(&mut file).context(HttpClientSnafu)?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    // A temporary file starts out private. Retain the export's read/write bits.
+                    let mode = file_path
+                        .metadata()
+                        .context(CreateFileSnafu)?
+                        .permissions()
+                        .mode();
+                    file.as_file()
+                        .set_permissions(std::fs::Permissions::from_mode(mode & 0o666))
+                        .context(CreateFileSnafu)?;
+                }
+                file.persist(&file_path)
+                    .map_err(|e| e.error)
+                    .context(CreateFileSnafu)?;
             } else {
                 log::debug!("Skipping existing file {}", file_path.display());
             }
